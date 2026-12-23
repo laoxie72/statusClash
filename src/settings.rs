@@ -34,12 +34,14 @@ pub fn acquire(dir: &Path) -> io::Result<Option<fs::File>> {
 #[serde(default)]
 pub struct Settings {
     pub show: bool,
+    pub desktop: bool,
     pub probe: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             show: true,
+            desktop: false,
             probe: true,
         }
     }
@@ -75,6 +77,7 @@ fn exclusive_handle_and_saved_preferences() {
     assert!(acquire(&dir).unwrap().is_some());
     let mut prefs = Settings::load(&dir).unwrap();
     assert_eq!(prefs, Settings::default());
+    prefs.desktop = true;
     prefs.show = false;
     prefs.save(&dir).unwrap();
     assert_eq!(Settings::load(&dir).unwrap(), prefs);
@@ -84,4 +87,9 @@ fn exclusive_handle_and_saved_preferences() {
     fs::remove_file(dir.join("instance.lock")).unwrap();
     fs::remove_file(dir.join("settings.json")).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn upgrade_keeps_existing_preferences() {
+    let prefs: Settings = serde_json::from_str(r#"{"show":true,"probe":false}"#).unwrap();
+    assert!(prefs.show && !prefs.desktop && !prefs.probe);
 }

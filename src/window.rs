@@ -56,6 +56,12 @@ fn has_layer_alpha(hwnd: HWND) -> bool {
     ok != 0 && flags & LWA_ALPHA != 0 && alpha == 255
 }
 
+fn work_area() -> Option<RECT> {
+    let mut area = RECT::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    (ok != 0).then_some(area)
+}
+
 pub struct Follower {
     pub hwnd: HWND,
     target: Option<(HWND, u32)>,
@@ -83,7 +89,7 @@ impl Follower {
         self.retry = if self.target.is_some() { 0 } else { 5 };
         self.target.map(|t| t.0)
     }
-    pub fn tick(&mut self, enabled: bool) {
+    pub fn tick(&mut self, enabled: bool, desktop: bool) {
         let hwnd = self.hwnd;
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -98,9 +104,48 @@ impl Follower {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             }
             let visible = IsWindowVisible(hwnd) != 0;
+            if !enabled {
+                if visible {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            }
+            let pinned = style & WS_EX_TOPMOST != 0;
+            if desktop {
+                let mut current = RECT::default();
+                let Some(area) = work_area() else { return };
+                if GetWindowRect(hwnd, &mut current) == 0 {
+                    return;
+                }
+                let (x, y) = anchor(
+                    area,
+                    current.right - current.left,
+                    current.bottom - current.top,
+                    GetDpiForWindow(hwnd),
+                );
+                if !visible || !pinned || current.left != x || current.top != y {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                    if !visible {
+                        windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                            hwnd,
+                            std::ptr::null(),
+                            0,
+                        );
+                    }
+                }
+                return;
+            }
             let Some(target) = self
                 .target()
-                .filter(|&w| enabled && IsWindowVisible(w) != 0 && IsIconic(w) == 0)
+                .filter(|&w| IsWindowVisible(w) != 0 && IsIconic(w) == 0)
             else {
                 if visible {
                     ShowWindow(hwnd, SW_HIDE);
@@ -137,6 +182,18 @@ impl Follower {
                 current.bottom - current.top,
                 GetDpiForWindow(target),
             );
+            let top = GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            if pinned && !top {
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
             let above = GetWindow(target, GW_HWNDPREV);
             let mut flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
             if !visible {
@@ -146,7 +203,6 @@ impl Follower {
                 flags |= SWP_NOZORDER
             }
             if !visible || above != hwnd || current.left != x || current.top != y {
-                let top = GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
                 let after = if top {
                     HWND_TOPMOST
                 } else if above.is_null()
@@ -211,14 +267,14 @@ mod tests {
             );
             let mut f = Follower::new(overlay);
             f.target = Some((target, owner(target)));
-            f.tick(true);
+            f.tick(true, false);
             assert_eq!(IsWindowVisible(overlay), 0);
             ShowWindow(target, SW_SHOWNOACTIVATE);
-            f.tick(true);
+            f.tick(true, false);
             assert_ne!(IsWindowVisible(overlay), 0);
             assert!(has_layer_alpha(overlay));
             SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
-            f.tick(true);
+            f.tick(true, false);
             assert!(has_layer_alpha(overlay));
             let mut before = RECT::default();
             GetWindowRect(overlay, &mut before);
@@ -231,7 +287,7 @@ mod tests {
                 600,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
-            f.tick(true);
+            f.tick(true, false);
             let mut after = RECT::default();
             GetWindowRect(overlay, &mut after);
             assert_eq!(
@@ -239,13 +295,45 @@ mod tests {
                 (110, 180)
             );
             ShowWindow(target, SW_SHOWMINNOACTIVE);
-            f.tick(true);
+            f.tick(true, false);
             assert_eq!(IsWindowVisible(overlay), 0);
             ShowWindow(target, SW_SHOWNOACTIVATE);
-            f.tick(true);
+            f.tick(true, false);
             assert_ne!(IsWindowVisible(overlay), 0);
             assert!(has_layer_alpha(overlay));
-            f.tick(false);
+            f.tick(true, true);
+            let mut pinned = RECT::default();
+            GetWindowRect(overlay, &mut pinned);
+            assert_eq!(
+                (pinned.left, pinned.top),
+                anchor(
+                    work_area().unwrap(),
+                    pinned.right - pinned.left,
+                    pinned.bottom - pinned.top,
+                    GetDpiForWindow(overlay)
+                )
+            );
+            assert_ne!(
+                GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
+                0
+            );
+            ShowWindow(target, SW_SHOWMINNOACTIVE);
+            f.tick(true, true);
+            assert_ne!(IsWindowVisible(overlay), 0);
+            f.tick(false, true);
+            assert_eq!(IsWindowVisible(overlay), 0);
+            f.tick(true, false);
+            assert_eq!(IsWindowVisible(overlay), 0);
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+            f.tick(true, false);
+            assert_eq!(
+                GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
+                0
+            );
+            let mut restored = RECT::default();
+            GetWindowRect(overlay, &mut restored);
+            assert_eq!((restored.left, restored.top), (after.left, after.top));
+            f.tick(false, false);
             assert_eq!(IsWindowVisible(overlay), 0);
             DestroyWindow(overlay);
             DestroyWindow(target);

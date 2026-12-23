@@ -13,6 +13,7 @@ use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 struct State {
     follower: Follower,
     show: CheckMenuItem,
+    desktop: CheckMenuItem,
     probe: CheckMenuItem,
     quit: MenuItem,
     feed: Feed,
@@ -52,10 +53,12 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
                 }
                 return;
             }
-            if event.id == *s.probe.id() || event.id == *s.show.id() {
+            if event.id == *s.probe.id() || event.id == *s.show.id() || event.id == *s.desktop.id()
+            {
                 changed = true;
                 let prefs = Settings {
                     show: s.show.is_checked(),
+                    desktop: s.desktop.is_checked(),
                     probe: s.probe.is_checked(),
                 };
                 if let Err(error) = directory().and_then(|dir| prefs.save(&dir)) {
@@ -70,7 +73,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
             s.hidden_ticks -= 1;
             return;
         }
-        s.follower.tick(s.show.is_checked());
+        s.follower.tick(s.show.is_checked(), s.desktop.is_checked());
         s.hidden_ticks = if unsafe { IsWindowVisible(s.follower.hwnd) } == 0 {
             4
         } else {
@@ -127,10 +130,17 @@ pub fn install(hwnd: HWND, feed: Feed) -> Result<Tray, Box<dyn std::error::Error
     let prefs = Settings::load(&directory()?)?;
     feed.enable_probe(prefs.probe);
     let show = CheckMenuItem::new("显示悬浮窗", true, prefs.show, None);
+    let desktop = CheckMenuItem::new("固定到桌面右下角", true, prefs.desktop, None);
     let probe = CheckMenuItem::new("检测 Google 连通性", true, prefs.probe, None);
     let quit = MenuItem::new("退出 StatusClash", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&show, &probe, &PredefinedMenuItem::separator(), &quit])?;
+    menu.append_items(&[
+        &show,
+        &desktop,
+        &probe,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])?;
     let icon = TrayIconBuilder::new()
         .with_icon(icon()?)
         .with_tooltip("StatusClash")
@@ -146,6 +156,7 @@ pub fn install(hwnd: HWND, feed: Feed) -> Result<Tray, Box<dyn std::error::Error
         s.replace(Some(State {
             follower,
             show,
+            desktop,
             probe,
             quit,
             feed,

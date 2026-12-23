@@ -1,6 +1,6 @@
 [package]
 name = "status-clash"
-version = "0.2.0"
+version = "0.2.1"
 license = "Apache-2.0"
 repository = "https://github.com/laoxie72/statusClash"
 edition = "2024"

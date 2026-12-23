@@ -64,7 +64,3 @@ cargo clippy --locked --all-targets
 ```
 
 交互式桌面可另行运行 `cargo test --locked move_resize_minimize_restore -- --ignored`，通过临时窗口验证吸附、移动、缩放、隐藏与恢复。
-
-## 许可
-
-本项目采用 [Apache License 2.0](LICENSE)。第三方组件按各自的许可证分发。

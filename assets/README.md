@@ -1,0 +1,1 @@
+icon.ico 包含 16、24、32、48、64、128、256 像素七种尺寸，随 status.rc 嵌入 EXE。attached.png 是第六步本机运行截图。

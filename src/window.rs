@@ -1,0 +1,254 @@
+use std::ptr::null_mut;
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::Threading::*,
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+fn anchor(r: RECT, width: i32, height: i32, dpi: u32) -> (i32, i32) {
+    let margin = (12 * dpi.max(96) as i32 + 48) / 96;
+    (
+        (r.right - width - margin).max(r.left),
+        (r.bottom - height - margin).max(r.top),
+    )
+}
+
+fn owner(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+fn find() -> Option<(HWND, u32)> {
+    // Validate the executable as another application may have the same caption.
+    unsafe {
+        let hwnd = FindWindowW(null_mut(), w!("Clash Verge"));
+        if hwnd.is_null() {
+            return None;
+        }
+        let pid = owner(hwnd);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n);
+        CloseHandle(process);
+        (ok != 0
+            && String::from_utf16_lossy(&buf[..n as usize])
+                .to_ascii_lowercase()
+                .ends_with(r"\clash-verge.exe"))
+        .then_some((hwnd, pid))
+    }
+}
+// WS_EX_LAYERED can be set by winit before our first tick. A window may
+// pass IsWindowVisible yet never be composited until its alpha is initialized.
+fn has_layer_alpha(hwnd: HWND) -> bool {
+    let mut alpha = 0;
+    let mut flags = 0;
+    let ok = unsafe { GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) };
+    ok != 0 && flags & LWA_ALPHA != 0 && alpha == 255
+}
+
+pub struct Follower {
+    pub hwnd: HWND,
+    target: Option<(HWND, u32)>,
+    retry: u32,
+}
+impl Follower {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            target: None,
+            retry: 0,
+        }
+    }
+    fn target(&mut self) -> Option<HWND> {
+        if let Some((hwnd, pid)) = self.target
+            && owner(hwnd) == pid
+        {
+            return Some(hwnd);
+        }
+        if self.retry > 0 {
+            self.retry -= 1;
+            return None;
+        }
+        self.target = find();
+        self.retry = if self.target.is_some() { 0 } else { 5 };
+        self.target.map(|t| t.0)
+    }
+    pub fn tick(&mut self, enabled: bool) {
+        let hwnd = self.hwnd;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let desired =
+                (style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+                    & !WS_EX_APPWINDOW;
+            if style != desired {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+            }
+            // Keep per-pixel transparency in egui, with no extra global dimming.
+            if !has_layer_alpha(hwnd) {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+            let visible = IsWindowVisible(hwnd) != 0;
+            let Some(target) = self
+                .target()
+                .filter(|&w| enabled && IsWindowVisible(w) != 0 && IsIconic(w) == 0)
+            else {
+                if visible {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            };
+            let mut r = RECT::default();
+            let mut current = RECT::default();
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(target, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+            if cloaked != 0
+                || GetWindowRect(target, &mut r) == 0
+                || GetWindowRect(hwnd, &mut current) == 0
+            {
+                if visible {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            }
+            // DWM excludes invisible resize borders. GetWindowRect is the fallback.
+            let mut frame = RECT::default();
+            if DwmGetWindowAttribute(
+                target,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&raw mut frame).cast(),
+                size_of::<RECT>() as u32,
+            ) == 0
+            {
+                r = frame;
+            }
+            let (x, y) = anchor(
+                r,
+                current.right - current.left,
+                current.bottom - current.top,
+                GetDpiForWindow(target),
+            );
+            let above = GetWindow(target, GW_HWNDPREV);
+            let mut flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+            if !visible {
+                flags |= SWP_SHOWWINDOW
+            }
+            if above == hwnd {
+                flags |= SWP_NOZORDER
+            }
+            if !visible || above != hwnd || current.left != x || current.top != y {
+                let top = GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                let after = if top {
+                    HWND_TOPMOST
+                } else if above.is_null()
+                    || GetWindowLongW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+                {
+                    HWND_TOP
+                } else {
+                    above
+                };
+                SetWindowPos(hwnd, after, x, y, 0, 0, flags);
+                if !visible {
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tracks_bounds_and_scaling() {
+        let mut r = RECT {
+            left: -1000,
+            top: 40,
+            right: -100,
+            bottom: 800,
+        };
+        assert_eq!(anchor(r, 300, 340, 96), (-412, 448));
+        r.right += 50;
+        r.bottom += 100;
+        assert_eq!(anchor(r, 450, 510, 144), (-518, 372));
+    }
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn move_resize_minimize_restore() {
+        unsafe {
+            let create = |w, h| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("StatusClash test"),
+                    WS_POPUP,
+                    10,
+                    10,
+                    w,
+                    h,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            let target = create(650, 500);
+            let overlay = create(300, 340);
+            assert!(!target.is_null() && !overlay.is_null());
+            let style = GetWindowLongW(overlay, GWL_EXSTYLE) as u32;
+            SetWindowLongW(
+                overlay,
+                GWL_EXSTYLE,
+                (style | WS_EX_LAYERED | WS_EX_TRANSPARENT) as i32,
+            );
+            let mut f = Follower::new(overlay);
+            f.target = Some((target, owner(target)));
+            f.tick(true);
+            assert_eq!(IsWindowVisible(overlay), 0);
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+            f.tick(true);
+            assert_ne!(IsWindowVisible(overlay), 0);
+            assert!(has_layer_alpha(overlay));
+            SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
+            f.tick(true);
+            assert!(has_layer_alpha(overlay));
+            let mut before = RECT::default();
+            GetWindowRect(overlay, &mut before);
+            SetWindowPos(
+                target,
+                null_mut(),
+                70,
+                90,
+                700,
+                600,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            f.tick(true);
+            let mut after = RECT::default();
+            GetWindowRect(overlay, &mut after);
+            assert_eq!(
+                (after.left - before.left, after.top - before.top),
+                (110, 180)
+            );
+            ShowWindow(target, SW_SHOWMINNOACTIVE);
+            f.tick(true);
+            assert_eq!(IsWindowVisible(overlay), 0);
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+            f.tick(true);
+            assert_ne!(IsWindowVisible(overlay), 0);
+            assert!(has_layer_alpha(overlay));
+            f.tick(false);
+            assert_eq!(IsWindowVisible(overlay), 0);
+            DestroyWindow(overlay);
+            DestroyWindow(target);
+        }
+    }
+}

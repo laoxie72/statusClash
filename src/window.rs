@@ -10,7 +10,11 @@ use windows_sys::{
             Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
         },
         System::Threading::*,
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, VK_LBUTTON},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -68,15 +72,22 @@ fn work_area() -> Option<RECT> {
     (ok != 0).then_some(area)
 }
 
-const HOLD: Duration = Duration::from_millis(300);
-struct Press {
-    start: Instant,
-    offset: (i32, i32),
-}
+const HOLD: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct Press(Option<Instant>);
 impl Press {
-    fn destination(&self, now: Instant, p: POINT) -> Option<(i32, i32)> {
-        (now.duration_since(self.start) >= HOLD)
-            .then_some((p.x - self.offset.0, p.y - self.offset.1))
+    fn update(&mut self, pressed: bool, down: bool) {
+        if !down {
+            self.0 = None;
+        } else if pressed {
+            self.0 = Some(Instant::now());
+        }
+    }
+    fn ready(&mut self, now: Instant) -> bool {
+        self.0
+            .take_if(|start| now.duration_since(*start) >= HOLD)
+            .is_some()
     }
 }
 
@@ -105,7 +116,7 @@ fn fit_position((x, y): (i32, i32), w: i32, h: i32) -> (i32, i32) {
 }
 pub struct Follower {
     pub position: Option<(i32, i32)>,
-    press: Option<Press>,
+    press: Press,
     pub hwnd: HWND,
     target: Option<(HWND, u32)>,
     retry: u32,
@@ -115,28 +126,38 @@ impl Follower {
         Self {
             hwnd,
             position: None,
-            press: None,
+            press: Press::default(),
             target: None,
             retry: 0,
         }
     }
-    pub fn pointer(&mut self, pressed: bool, down: bool) -> bool {
-        if !down {
-            return self.press.take().is_some_and(|p| p.start.elapsed() >= HOLD);
+    pub fn pointer(&mut self, pressed: bool, down: bool) {
+        self.press.update(pressed, down);
+    }
+    pub fn start_move(&mut self) -> bool {
+        if !self.press.ready(Instant::now()) {
+            return false;
         }
-        if pressed {
-            let mut r = RECT::default();
-            let mut p = POINT::default();
-            unsafe {
-                if GetWindowRect(self.hwnd, &mut r) != 0 && GetCursorPos(&mut p) != 0 {
-                    self.press = Some(Press {
-                        start: Instant::now(),
-                        offset: (p.x - r.left, p.y - r.top),
-                    });
-                }
+        let mut cursor = POINT::default();
+        unsafe {
+            if GetKeyState(VK_LBUTTON as i32) >= 0 || GetCursorPos(&mut cursor) == 0 {
+                return false;
             }
+            let coords = ((cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16)) as isize;
+            ReleaseCapture();
+            // Synchronous: Windows drives the modal move loop until release or Escape.
+            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, coords);
+            let mut r = RECT::default();
+            if GetWindowRect(self.hwnd, &mut r) == 0 {
+                return false;
+            }
+            self.position = Some(fit_position(
+                (r.left, r.top),
+                r.right - r.left,
+                r.bottom - r.top,
+            ));
+            true
         }
-        false
     }
     fn target(&mut self) -> Option<HWND> {
         if let Some((hwnd, pid)) = self.target
@@ -163,7 +184,7 @@ impl Follower {
                 desired &= !WS_EX_TRANSPARENT;
             }
             if !desktop || !enabled {
-                self.press = None;
+                self.press = Press::default();
             }
             if style != desired {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
@@ -188,14 +209,7 @@ impl Follower {
                 }
                 let w = current.right - current.left;
                 let h = current.bottom - current.top;
-                let mut cursor = POINT::default();
-                let drag = self.press.as_ref().and_then(|press| {
-                    if GetCursorPos(&mut cursor) == 0 {
-                        return None;
-                    }
-                    press.destination(Instant::now(), cursor)
-                });
-                let (x, y) = if let Some(pos) = drag.or(self.position) {
+                let (x, y) = if let Some(pos) = self.position {
                     let pos = fit_position(pos, w, h);
                     self.position = Some(pos);
                     pos
@@ -305,16 +319,13 @@ mod tests {
     #[test]
     fn hold_threshold() {
         let start = Instant::now();
-        let press = Press {
-            start,
-            offset: (65, 80),
-        };
-        let p = POINT { x: -100, y: 300 };
-        assert_eq!(
-            press.destination(start + Duration::from_millis(299), p),
-            None
-        );
-        assert_eq!(press.destination(start + HOLD, p), Some((-165, 220)));
+        let mut press = Press(Some(start));
+        assert!(!press.ready(start + Duration::from_millis(149)));
+        assert!(press.ready(start + HOLD));
+        assert!(!press.ready(start + HOLD));
+        press.update(true, true);
+        press.update(false, false);
+        assert!(!press.ready(start + Duration::from_secs(1)));
     }
     #[test]
     fn tracks_bounds_and_scaling() {

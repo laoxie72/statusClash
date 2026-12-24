@@ -42,9 +42,8 @@ pub fn pointer(pressed: bool, down: bool) {
         };
         if let Some(s) = state.as_mut()
             && !s.follow.is_checked()
-            && s.follower.pointer(pressed, down)
         {
-            s.save();
+            s.follower.pointer(pressed, down);
         }
     });
 }
@@ -91,7 +90,14 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
             s.hidden_ticks -= 1;
             return;
         }
-        s.follower.tick(s.show.is_checked(), !s.follow.is_checked());
+        let show = s.show.is_checked();
+        let desktop = !s.follow.is_checked();
+        // Keep the mutable borrow across the native move so nested timer ticks
+        // cannot snap the window back to its previous position.
+        if show && desktop && s.follower.start_move() {
+            s.save();
+        }
+        s.follower.tick(show, desktop);
         s.hidden_ticks = if unsafe { IsWindowVisible(s.follower.hwnd) } == 0 {
             4
         } else {

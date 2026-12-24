@@ -13,7 +13,7 @@ use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 struct State {
     follower: Follower,
     show: CheckMenuItem,
-    desktop: CheckMenuItem,
+    follow: CheckMenuItem,
     probe: CheckMenuItem,
     quit: MenuItem,
     feed: Feed,
@@ -21,6 +21,32 @@ struct State {
     tooltip: String,
     updated: Option<std::time::Instant>,
     hidden_ticks: u8,
+}
+impl State {
+    fn save(&self) {
+        let prefs = Settings {
+            show: self.show.is_checked(),
+            desktop: !self.follow.is_checked(),
+            probe: self.probe.is_checked(),
+            position: self.follower.position,
+        };
+        if let Err(error) = directory().and_then(|dir| prefs.save(&dir)) {
+            eprintln!("Cannot save preferences: {error}");
+        }
+    }
+}
+pub fn pointer(pressed: bool, down: bool) {
+    STATE.with(|slot| {
+        let Ok(mut state) = slot.try_borrow_mut() else {
+            return;
+        };
+        if let Some(s) = state.as_mut()
+            && !s.follow.is_checked()
+            && s.follower.pointer(pressed, down)
+        {
+            s.save();
+        }
+    });
 }
 thread_local! {
     #[allow(clippy::missing_const_for_thread_local, reason="Rust 1.100 flags the already-const initializer in thread_local!")]
@@ -53,17 +79,9 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
                 }
                 return;
             }
-            if event.id == *s.probe.id() || event.id == *s.show.id() || event.id == *s.desktop.id()
-            {
+            if event.id == *s.probe.id() || event.id == *s.show.id() || event.id == *s.follow.id() {
                 changed = true;
-                let prefs = Settings {
-                    show: s.show.is_checked(),
-                    desktop: s.desktop.is_checked(),
-                    probe: s.probe.is_checked(),
-                };
-                if let Err(error) = directory().and_then(|dir| prefs.save(&dir)) {
-                    eprintln!("Cannot save preferences: {error}");
-                }
+                s.save();
             }
             if event.id == *s.probe.id() {
                 s.feed.enable_probe(s.probe.is_checked());
@@ -73,7 +91,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
             s.hidden_ticks -= 1;
             return;
         }
-        s.follower.tick(s.show.is_checked(), s.desktop.is_checked());
+        s.follower.tick(s.show.is_checked(), !s.follow.is_checked());
         s.hidden_ticks = if unsafe { IsWindowVisible(s.follower.hwnd) } == 0 {
             4
         } else {
@@ -130,13 +148,13 @@ pub fn install(hwnd: HWND, feed: Feed) -> Result<Tray, Box<dyn std::error::Error
     let prefs = Settings::load(&directory()?)?;
     feed.enable_probe(prefs.probe);
     let show = CheckMenuItem::new("显示悬浮窗", true, prefs.show, None);
-    let desktop = CheckMenuItem::new("固定到桌面右下角", true, prefs.desktop, None);
+    let follow = CheckMenuItem::new("固定在 Clash", true, !prefs.desktop, None);
     let probe = CheckMenuItem::new("检测 Google 连通性", true, prefs.probe, None);
     let quit = MenuItem::new("退出 StatusClash", true, None);
     let menu = Menu::new();
     menu.append_items(&[
         &show,
-        &desktop,
+        &follow,
         &probe,
         &PredefinedMenuItem::separator(),
         &quit,
@@ -147,7 +165,8 @@ pub fn install(hwnd: HWND, feed: Feed) -> Result<Tray, Box<dyn std::error::Error
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(true)
         .build()?;
-    let follower = Follower::new(hwnd);
+    let mut follower = Follower::new(hwnd);
+    follower.position = prefs.position;
     let id = unsafe { SetTimer(null_mut(), 0, 32, Some(tick)) };
     if id == 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -156,7 +175,7 @@ pub fn install(hwnd: HWND, feed: Feed) -> Result<Tray, Box<dyn std::error::Error
         s.replace(Some(State {
             follower,
             show,
-            desktop,
+            follow,
             probe,
             quit,
             feed,

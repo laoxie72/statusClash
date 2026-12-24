@@ -35,6 +35,7 @@ pub fn acquire(dir: &Path) -> io::Result<Option<fs::File>> {
 pub struct Settings {
     pub show: bool,
     pub desktop: bool,
+    pub position: Option<(i32, i32)>,
     pub probe: bool,
 }
 impl Default for Settings {
@@ -42,6 +43,7 @@ impl Default for Settings {
         Self {
             show: true,
             desktop: false,
+            position: None,
             probe: true,
         }
     }
@@ -78,6 +80,7 @@ fn exclusive_handle_and_saved_preferences() {
     let mut prefs = Settings::load(&dir).unwrap();
     assert_eq!(prefs, Settings::default());
     prefs.desktop = true;
+    prefs.position = Some((-750, 250));
     prefs.show = false;
     prefs.save(&dir).unwrap();
     assert_eq!(Settings::load(&dir).unwrap(), prefs);

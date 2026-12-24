@@ -120,6 +120,9 @@ impl eframe::App for Overlay {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let (pressed, down) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+        crate::tray::pointer(pressed, down);
         let v = self.feed.view.lock().unwrap();
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let p = ui.painter();
@@ -186,7 +189,7 @@ pub fn launch() -> eframe::Result {
             .with_transparent(true)
             .with_resizable(false)
             .with_taskbar(false)
-            .with_mouse_passthrough(true)
+            .with_mouse_passthrough(false)
             .with_position([-10000., -10000.])
             .with_active(false),
         ..Default::default()

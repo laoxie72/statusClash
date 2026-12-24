@@ -1,8 +1,14 @@
-use std::ptr::null_mut;
+use std::{
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Dwm::*,
+        Graphics::{
+            Dwm::*,
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
+        },
         System::Threading::*,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
@@ -62,7 +68,44 @@ fn work_area() -> Option<RECT> {
     (ok != 0).then_some(area)
 }
 
+const HOLD: Duration = Duration::from_millis(300);
+struct Press {
+    start: Instant,
+    offset: (i32, i32),
+}
+impl Press {
+    fn destination(&self, now: Instant, p: POINT) -> Option<(i32, i32)> {
+        (now.duration_since(self.start) >= HOLD)
+            .then_some((p.x - self.offset.0, p.y - self.offset.1))
+    }
+}
+
+fn fit_position((x, y): (i32, i32), w: i32, h: i32) -> (i32, i32) {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return (x, y);
+        }
+    }
+    let r = info.rcWork;
+    (
+        x.clamp(r.left, (r.right - w).max(r.left)),
+        y.clamp(r.top, (r.bottom - h).max(r.top)),
+    )
+}
 pub struct Follower {
+    pub position: Option<(i32, i32)>,
+    press: Option<Press>,
     pub hwnd: HWND,
     target: Option<(HWND, u32)>,
     retry: u32,
@@ -71,9 +114,29 @@ impl Follower {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
+            position: None,
+            press: None,
             target: None,
             retry: 0,
         }
+    }
+    pub fn pointer(&mut self, pressed: bool, down: bool) -> bool {
+        if !down {
+            return self.press.take().is_some_and(|p| p.start.elapsed() >= HOLD);
+        }
+        if pressed {
+            let mut r = RECT::default();
+            let mut p = POINT::default();
+            unsafe {
+                if GetWindowRect(self.hwnd, &mut r) != 0 && GetCursorPos(&mut p) != 0 {
+                    self.press = Some(Press {
+                        start: Instant::now(),
+                        offset: (p.x - r.left, p.y - r.top),
+                    });
+                }
+            }
+        }
+        false
     }
     fn target(&mut self) -> Option<HWND> {
         if let Some((hwnd, pid)) = self.target
@@ -93,9 +156,15 @@ impl Follower {
         let hwnd = self.hwnd;
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let desired =
+            let mut desired =
                 (style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED)
                     & !WS_EX_APPWINDOW;
+            if desktop {
+                desired &= !WS_EX_TRANSPARENT;
+            }
+            if !desktop || !enabled {
+                self.press = None;
+            }
             if style != desired {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
             }
@@ -117,12 +186,22 @@ impl Follower {
                 if GetWindowRect(hwnd, &mut current) == 0 {
                     return;
                 }
-                let (x, y) = anchor(
-                    area,
-                    current.right - current.left,
-                    current.bottom - current.top,
-                    GetDpiForWindow(hwnd),
-                );
+                let w = current.right - current.left;
+                let h = current.bottom - current.top;
+                let mut cursor = POINT::default();
+                let drag = self.press.as_ref().and_then(|press| {
+                    if GetCursorPos(&mut cursor) == 0 {
+                        return None;
+                    }
+                    press.destination(Instant::now(), cursor)
+                });
+                let (x, y) = if let Some(pos) = drag.or(self.position) {
+                    let pos = fit_position(pos, w, h);
+                    self.position = Some(pos);
+                    pos
+                } else {
+                    anchor(area, w, h, GetDpiForWindow(hwnd))
+                };
                 if !visible || !pinned || current.left != x || current.top != y {
                     SetWindowPos(
                         hwnd,
@@ -224,6 +303,20 @@ impl Follower {
 mod tests {
     use super::*;
     #[test]
+    fn hold_threshold() {
+        let start = Instant::now();
+        let press = Press {
+            start,
+            offset: (65, 80),
+        };
+        let p = POINT { x: -100, y: 300 };
+        assert_eq!(
+            press.destination(start + Duration::from_millis(299), p),
+            None
+        );
+        assert_eq!(press.destination(start + HOLD, p), Some((-165, 220)));
+    }
+    #[test]
     fn tracks_bounds_and_scaling() {
         let mut r = RECT {
             left: -1000,
@@ -302,6 +395,10 @@ mod tests {
             assert_ne!(IsWindowVisible(overlay), 0);
             assert!(has_layer_alpha(overlay));
             f.tick(true, true);
+            assert_eq!(
+                GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
+                0
+            );
             let mut pinned = RECT::default();
             GetWindowRect(overlay, &mut pinned);
             assert_eq!(
@@ -317,6 +414,13 @@ mod tests {
                 GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
                 0
             );
+            f.position = Some((120, 110));
+            f.tick(true, true);
+            GetWindowRect(overlay, &mut pinned);
+            assert_eq!(
+                (pinned.left, pinned.top),
+                fit_position((120, 110), 300, 340)
+            );
             ShowWindow(target, SW_SHOWMINNOACTIVE);
             f.tick(true, true);
             assert_ne!(IsWindowVisible(overlay), 0);
@@ -328,6 +432,10 @@ mod tests {
             f.tick(true, false);
             assert_eq!(
                 GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
+                0
+            );
+            assert_ne!(
+                GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
                 0
             );
             let mut restored = RECT::default();
